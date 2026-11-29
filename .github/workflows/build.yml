@@ -19,12 +19,40 @@ jobs:
       - name: Build Release
         run: cmake --build build --config Release
 
-      - name: Stage files
+      - name: Stage files & download dinput8.dll (Win32)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/scripts | Out-Null
           Copy-Item build/Release/NFSProStreetDemos.SpeedrunFix.asi dist/scripts/
           Copy-Item NFSProStreetDemos.SpeedrunFix.ini dist/scripts/
+
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/ThirteenAG/Ultimate-ASI-Loader/releases/latest" -Headers @{ "User-Agent" = "GitHubActions" }
+          $asset = $rel.assets | Where-Object { $_.name -match "dinput8.*Win32.*\.zip$" } | Select-Object -First 1
+          if (-not $asset) {
+            $asset = $rel.assets | Where-Object { $_.name -eq "Ultimate-ASI-Loader.zip" } | Select-Object -First 1
+          }
+          if (-not $asset) {
+            $asset = $rel.assets | Where-Object { $_.name -match "\.zip$" -and $_.name -notmatch "x64|64|src|source" } | Select-Object -First 1
+          }
+          if (-not $asset) {
+            throw "Win32 ASI Loader archive not found in latest release."
+          }
+
+          Write-Host "Downloading $($asset.name)..."
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "asi_loader.zip"
+          Expand-Archive -Path "asi_loader.zip" -DestinationPath "asi_tmp" -Force
+
+          $dll = Get-ChildItem -Path "asi_tmp" -Filter "*.dll" -Recurse | Select-Object -First 1
+          if (-not $dll) {
+            throw "DLL not found inside $($asset.name)."
+          }
+
+          Copy-Item $dll.FullName "dist/dinput8.dll"
+          if (-not (Test-Path "dist/dinput8.dll")) {
+            throw "dist/dinput8.dll was not created."
+          }
+
+          Get-ChildItem -Path "dist" -Recurse
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
