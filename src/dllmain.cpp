@@ -34,7 +34,7 @@ struct BuildProfile {
     uintptr_t fnGetWindowedCfg;      // __thiscall uint32_t(void* mgr, int key)
     uintptr_t fnWinInit;             // 83 EC 48 53 55 56
     uintptr_t callSetResolution;     // E8 ... inside WinInit
-    uintptr_t callFillPresentParams; // E8 ... inside CreateDeviceInner
+    uintptr_t fnFillPresentParams;   // 83 EC 1C 53 55 (called by CreateDevice & ResetDevice)
     uintptr_t iatCreateWindowExA;
     uintptr_t iatDirect3DCreate9;
     uintptr_t mouseWinOffset;        // 83 E1 18 -> 83 E1 00 for Borderless
@@ -57,7 +57,7 @@ constexpr BuildProfile kProfileRegular = {
     0x006DD050,
     0x006F1120,
     0x006F1253,
-    0x006E8C9B,
+    0x006E34C0,
     0x00916400,
     0x00916520,
     0x006F1559,
@@ -80,7 +80,7 @@ constexpr BuildProfile kProfilePorsche = {
     0x006DD010,
     0x006F1300,
     0x006F1433,
-    0x006E8CEB,
+    0x006E34B0,
     0x00916400,
     0x00916520,
     0x006F1739,
@@ -101,12 +101,11 @@ struct ModeEntry {
 using GetResolutionFn     = ModeEntry* (__thiscall*)(void* mgr);
 using GetWindowedCfgFn    = uint32_t(__thiscall*)(void* mgr, int key);
 using SetResolutionFn     = void(__thiscall*)(void* mgr, uint32_t w, uint32_t h, uint32_t hz);
-using FillPresentParamsFn = void(__thiscall*)(void* devWrap, uint32_t arg);
+using FillPresentParamsFn = void(__thiscall*)(void* devWrap, uint8_t* cfg);
 using DrawFmvQuadFn       = void(__thiscall*)(void* renderer, void* target, int flag);
 using CreateWindowExAFn   = HWND(WINAPI*)(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
 using Direct3DCreate9Fn   = IDirect3D9*(WINAPI*)(UINT);
 using CreateDeviceFn      = HRESULT(STDMETHODCALLTYPE*)(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*, IDirect3DDevice9**);
-using ResetFn             = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 
 Config              g_Cfg{};
 const BuildProfile* g_Prof = nullptr;
@@ -114,8 +113,8 @@ HWND                g_GameHwnd = nullptr;
 
 uint32_t g_LastModeW    = 0;
 uint32_t g_LastModeH    = 0;
-uint32_t g_LastAppliedW = 0;
-uint32_t g_LastAppliedH = 0;
+uint32_t g_LastCfgW     = 0;
+uint32_t g_LastCfgH     = 0;
 
 double g_HudDivBase     = 4.0 / 3.0;
 double g_MouseWideSpanX = 480.0 * (16.0 / 9.0);
@@ -128,7 +127,6 @@ FillPresentParamsFn g_OrigFillPP          = nullptr;
 CreateWindowExAFn   g_OrigCreateWindowExA = nullptr;
 Direct3DCreate9Fn   g_OrigDirect3DCreate9 = nullptr;
 CreateDeviceFn      g_OrigCreateDevice    = nullptr;
-ResetFn             g_OrigReset           = nullptr;
 
 // ============================================================================
 // INI parsing, MD5 detection, and memory patching utilities
@@ -278,9 +276,39 @@ uintptr_t HookRelCall(uintptr_t callSite, uintptr_t hookTarget) {
     return origTarget;
 }
 
+void* InstallDetour5(uintptr_t target, uintptr_t hookFn, const uint8_t expected[5]) {
+    if (!CheckBytes(target, expected, 5)) return nullptr;
+
+    auto* tramp = static_cast<uint8_t*>(VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!tramp) return nullptr;
+
+    std::memcpy(tramp, reinterpret_cast<const void*>(target), 5);
+    tramp[5] = 0xE9;
+    int32_t backRel = static_cast<int32_t>((target + 5) - (reinterpret_cast<uintptr_t>(tramp) + 10));
+    std::memcpy(tramp + 6, &backRel, 4);
+    FlushInstructionCache(GetCurrentProcess(), tramp, 10);
+
+    if (!WriteJmp(target, hookFn, 5)) {
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        return nullptr;
+    }
+    return tramp;
+}
+
 // ============================================================================
 // Engine helpers & window geometry
 // ============================================================================
+
+HWND GetGameHwnd() {
+    if (g_Prof) {
+        HWND mgrHwnd = *reinterpret_cast<HWND*>(g_Prof->g_DisplayMgr + 0x18);
+        if (mgrHwnd && IsWindow(mgrHwnd)) {
+            g_GameHwnd = mgrHwnd;
+            return mgrHwnd;
+        }
+    }
+    return (g_GameHwnd && IsWindow(g_GameHwnd)) ? g_GameHwnd : nullptr;
+}
 
 ModeEntry* GetModeEntry() {
     if (!g_Prof) return nullptr;
@@ -375,15 +403,28 @@ void ApplyWindowStyleAndSize(HWND hwnd, uint32_t clientW, uint32_t clientH) {
     int x = 0, y = 0, winW = 0, winH = 0;
     ComputeWindowLayout(static_cast<int>(clientW), static_cast<int>(clientH), exStyle, style, x, y, winW, winH);
 
+    RECT curClient{};
+    GetClientRect(hwnd, &curClient);
+    const LONG curStyle = GetWindowLongA(hwnd, GWL_STYLE);
+    const bool sizeMatches = ((curClient.right - curClient.left) == static_cast<LONG>(clientW)) &&
+                             ((curClient.bottom - curClient.top) == static_cast<LONG>(clientH));
+    const bool styleMatches = (static_cast<DWORD>(curStyle) == style);
+    if (sizeMatches && styleMatches) return;
+
     SetWindowLongA(hwnd, GWL_EXSTYLE, static_cast<LONG>(exStyle));
     SetWindowLongA(hwnd, GWL_STYLE, static_cast<LONG>(style));
-    SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, winW, winH, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+    UINT flags = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    if (GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()) {
+        flags |= SWP_ASYNCWINDOWPOS;
+    }
+    SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, winW, winH, flags);
 }
 
 float __cdecl Hook_GetAspectRatio();
 
 // ============================================================================
-// Hooks: WindowedMode + Dynamic In-Game Resolution Change (D3D9 Reset)
+// Hooks: WindowedMode + Dynamic In-Game Resolution Change
 // ============================================================================
 
 void __stdcall OnWinInitEntry() {
@@ -418,28 +459,97 @@ void __fastcall Hook_SetResolution(void* mgr, void* /*edx*/, uint32_t w, uint32_
         if (m && m->width > 0 && m->height > 0) {
             if (cfgW == 0 || cfgH == 0) {
                 SyncWindowedConfig(m->width, m->height);
+                cfgW = m->width;
+                cfgH = m->height;
             }
             g_LastModeW = m->width;
             g_LastModeH = m->height;
+            g_LastCfgW  = cfgW;
+            g_LastCfgH  = cfgH;
         }
     }
 }
 
-void __fastcall Hook_FillPresentParams(void* devWrap, void* /*edx*/, uint32_t arg) {
-    if (g_OrigFillPP) {
-        g_OrigFillPP(devWrap, arg);
+// Direct detour on FillPresentParams (0x006E34C0 Regular / 0x006E34B0 Porsche):
+// Intercepts BOTH initial CreateDevice AND every in-game ResetDevice (resolution switch / Alt-Tab)
+void __fastcall Hook_FillPresentParams(void* devWrapPtr, void* /*edx*/, uint8_t* cfg) {
+    auto* devWrap = static_cast<uint8_t*>(devWrapPtr);
+    const bool isWindowed = (g_Cfg.WindowedMode == 1 || g_Cfg.WindowedMode == 2);
+
+    uint32_t targetW = 0;
+    uint32_t targetH = 0;
+    HWND hwnd = GetGameHwnd();
+
+    if (isWindowed && devWrap) {
+        if (g_Prof) {
+            *reinterpret_cast<int*>(g_Prof->g_WindowedFlag) = 1;
+        }
+
+        // Native engine windowed flag & window handle inside DeviceWrapper
+        devWrap[0x19C] = 1;
+        if (hwnd) {
+            *reinterpret_cast<HWND*>(devWrap + 0x1A0) = hwnd;
+        }
+
+        uint32_t cfgW = cfg ? *reinterpret_cast<uint32_t*>(cfg + 0x6C) : 0;
+        uint32_t cfgH = cfg ? *reinterpret_cast<uint32_t*>(cfg + 0x70) : 0;
+        ModeEntry* mode = GetModeEntry();
+        uint32_t modeW = (mode && mode->width > 0) ? mode->width : 0;
+        uint32_t modeH = (mode && mode->height > 0) ? mode->height : 0;
+
+        if (cfgW > 0 && cfgH > 0 && (cfgW != g_LastCfgW || cfgH != g_LastCfgH)) {
+            targetW = cfgW;
+            targetH = cfgH;
+        } else if (modeW > 0 && modeH > 0 && (modeW != g_LastModeW || modeH != g_LastModeH)) {
+            targetW = modeW;
+            targetH = modeH;
+        } else if (cfgW > 0 && cfgH > 0) {
+            targetW = cfgW;
+            targetH = cfgH;
+        } else if (modeW > 0 && modeH > 0) {
+            targetW = modeW;
+            targetH = modeH;
+        }
+
+        if (targetW > 0 && targetH > 0) {
+            if (cfg) {
+                *reinterpret_cast<uint32_t*>(cfg + 0x6C) = targetW;
+                *reinterpret_cast<uint32_t*>(cfg + 0x70) = targetH;
+            }
+            SyncWindowedConfig(targetW, targetH);
+            g_LastCfgW = targetW;
+            g_LastCfgH = targetH;
+        }
+        if (modeW > 0 && modeH > 0) {
+            g_LastModeW = modeW;
+            g_LastModeH = modeH;
+        }
     }
-    if ((g_Cfg.WindowedMode == 1 || g_Cfg.WindowedMode == 2) && devWrap) {
-        auto* pp = reinterpret_cast<D3DPRESENT_PARAMETERS*>(static_cast<uint8_t*>(devWrap) + 0x134);
+
+    if (g_OrigFillPP) {
+        g_OrigFillPP(devWrapPtr, cfg);
+    }
+
+    if (isWindowed && devWrap) {
+        auto* pp = reinterpret_cast<D3DPRESENT_PARAMETERS*>(devWrap + 0x134);
+        if (targetW == 0 || targetH == 0) {
+            GetActiveResolution(targetW, targetH);
+        }
+
         pp->Windowed = TRUE;
         pp->FullScreen_RefreshRateInHz = 0;
-
-        uint32_t w = 0, h = 0;
-        GetActiveResolution(w, h);
-        if (w > 0 && h > 0) {
-            pp->BackBufferWidth = w;
-            pp->BackBufferHeight = h;
+        if (targetW > 0 && targetH > 0) {
+            pp->BackBufferWidth = targetW;
+            pp->BackBufferHeight = targetH;
         }
+        if (hwnd) {
+            pp->hDeviceWindow = hwnd;
+            ApplyWindowStyleAndSize(hwnd, pp->BackBufferWidth, pp->BackBufferHeight);
+        }
+    }
+
+    if (g_Cfg.FixAspectRatio) {
+        Hook_GetAspectRatio();
     }
 }
 
@@ -465,94 +575,6 @@ HWND WINAPI Hook_CreateWindowExA(
     return hwnd;
 }
 
-HRESULT STDMETHODCALLTYPE Hook_D3D9Reset(IDirect3DDevice9* pDev, D3DPRESENT_PARAMETERS* pPP) {
-    static thread_local bool s_InReset = false;
-    if (!pPP || !g_OrigReset) {
-        return g_OrigReset ? g_OrigReset(pDev, pPP) : D3DERR_INVALIDCALL;
-    }
-    if (s_InReset) {
-        return D3D_OK;
-    }
-
-    struct ResetGuard {
-        bool& f;
-        explicit ResetGuard(bool& flag) : f(flag) { f = true; }
-        ~ResetGuard() { f = false; }
-    } guard(s_InReset);
-
-    HWND hwnd = pPP->hDeviceWindow ? pPP->hDeviceWindow : g_GameHwnd;
-    if (hwnd) {
-        g_GameHwnd = hwnd;
-        pPP->hDeviceWindow = hwnd;
-    }
-
-    uint32_t ppOrigW = pPP->BackBufferWidth;
-    uint32_t ppOrigH = pPP->BackBufferHeight;
-    uint32_t targetW = ppOrigW;
-    uint32_t targetH = ppOrigH;
-
-    if (g_Cfg.WindowedMode == 1 || g_Cfg.WindowedMode == 2) {
-        if (g_Prof) {
-            *reinterpret_cast<int*>(g_Prof->g_WindowedFlag) = 1;
-        }
-
-        ModeEntry* mode = GetModeEntry();
-        uint32_t modeW = (mode && mode->width > 0) ? mode->width : 0;
-        uint32_t modeH = (mode && mode->height > 0) ? mode->height : 0;
-
-        uint32_t cfgW = 0, cfgH = 0;
-        ReadWindowedConfig(cfgW, cfgH);
-
-        if (ppOrigW > 0 && ppOrigH > 0 && (ppOrigW != g_LastAppliedW || ppOrigH != g_LastAppliedH)) {
-            targetW = ppOrigW;
-            targetH = ppOrigH;
-        } else if (modeW > 0 && modeH > 0 && (modeW != g_LastModeW || modeH != g_LastModeH)) {
-            targetW = modeW;
-            targetH = modeH;
-        } else if (cfgW > 0 && cfgH > 0 && (cfgW != g_LastAppliedW || cfgH != g_LastAppliedH)) {
-            targetW = cfgW;
-            targetH = cfgH;
-        } else if (targetW == 0 || targetH == 0) {
-            GetActiveResolution(targetW, targetH);
-        }
-
-        if (modeW > 0 && modeH > 0) {
-            g_LastModeW = modeW;
-            g_LastModeH = modeH;
-        }
-
-        SyncWindowedConfig(targetW, targetH);
-
-        pPP->Windowed = TRUE;
-        pPP->FullScreen_RefreshRateInHz = 0;
-        pPP->BackBufferWidth = targetW;
-        pPP->BackBufferHeight = targetH;
-
-        ApplyWindowStyleAndSize(hwnd, targetW, targetH);
-
-        HRESULT hr = g_OrigReset(pDev, pPP);
-        if (hr == D3DERR_INVALIDCALL) {
-            pPP->BackBufferFormat = D3DFMT_UNKNOWN;
-            pPP->PresentationInterval = D3DPRESENT_INTERVAL_DEFAULT;
-            hr = g_OrigReset(pDev, pPP);
-        }
-
-        if (SUCCEEDED(hr)) {
-            g_LastAppliedW = targetW;
-            g_LastAppliedH = targetH;
-            ApplyWindowStyleAndSize(hwnd, targetW, targetH);
-            Hook_GetAspectRatio();
-        }
-        return hr;
-    }
-
-    HRESULT hr = g_OrigReset(pDev, pPP);
-    if (SUCCEEDED(hr) && g_Cfg.FixAspectRatio) {
-        Hook_GetAspectRatio();
-    }
-    return hr;
-}
-
 HRESULT STDMETHODCALLTYPE Hook_D3D9CreateDevice(
     IDirect3D9* pD3D, UINT Adapter, D3DDEVTYPE DeviceType, HWND hFocusWindow,
     DWORD BehaviorFlags, D3DPRESENT_PARAMETERS* pPP, IDirect3DDevice9** ppDevice)
@@ -560,50 +582,24 @@ HRESULT STDMETHODCALLTYPE Hook_D3D9CreateDevice(
     if (hFocusWindow) g_GameHwnd = hFocusWindow;
     else if (pPP && pPP->hDeviceWindow) g_GameHwnd = pPP->hDeviceWindow;
 
-    if (pPP && (g_Cfg.WindowedMode == 1 || g_Cfg.WindowedMode == 2)) {
-        if (g_Prof) {
-            *reinterpret_cast<int*>(g_Prof->g_WindowedFlag) = 1;
-        }
+    const bool isWindowed = (g_Cfg.WindowedMode == 1 || g_Cfg.WindowedMode == 2);
+    if (pPP && isWindowed) {
         uint32_t w = pPP->BackBufferWidth;
         uint32_t h = pPP->BackBufferHeight;
         if (w == 0 || h == 0) GetActiveResolution(w, h);
 
-        SyncWindowedConfig(w, h);
         pPP->Windowed = TRUE;
         pPP->FullScreen_RefreshRateInHz = 0;
         pPP->BackBufferWidth = w;
         pPP->BackBufferHeight = h;
         if (g_GameHwnd) pPP->hDeviceWindow = g_GameHwnd;
-
-        g_LastAppliedW = w;
-        g_LastAppliedH = h;
-        if (ModeEntry* mode = GetModeEntry(); mode && mode->width > 0 && mode->height > 0) {
-            g_LastModeW = mode->width;
-            g_LastModeH = mode->height;
-        }
-
-        ApplyWindowStyleAndSize(g_GameHwnd, w, h);
     }
 
     HRESULT hr = g_OrigCreateDevice(pD3D, Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPP, ppDevice);
-    if (hr == D3DERR_INVALIDCALL && pPP && (g_Cfg.WindowedMode == 1 || g_Cfg.WindowedMode == 2)) {
+    if (hr == D3DERR_INVALIDCALL && pPP && isWindowed) {
         pPP->BackBufferFormat = D3DFMT_UNKNOWN;
         pPP->PresentationInterval = D3DPRESENT_INTERVAL_DEFAULT;
         hr = g_OrigCreateDevice(pD3D, Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPP, ppDevice);
-    }
-
-    if (SUCCEEDED(hr) && ppDevice && *ppDevice) {
-        auto** vtbl = *reinterpret_cast<void***>(*ppDevice);
-        if (vtbl && vtbl[16] != reinterpret_cast<void*>(&Hook_D3D9Reset)) {
-            if (!g_OrigReset) {
-                g_OrigReset = reinterpret_cast<ResetFn>(vtbl[16]);
-            }
-            WriteU32(reinterpret_cast<uintptr_t>(&vtbl[16]),
-                     static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&Hook_D3D9Reset)));
-        }
-        if (g_Cfg.WindowedMode == 1 || g_Cfg.WindowedMode == 2) {
-            ApplyWindowStyleAndSize(g_GameHwnd, g_LastAppliedW, g_LastAppliedH);
-        }
     }
     return hr;
 }
@@ -629,7 +625,7 @@ IDirect3D9* WINAPI Hook_Direct3DCreate9(UINT SDKVersion) {
 
 float __cdecl Hook_GetAspectRatio() {
     auto* devWrap = *reinterpret_cast<uint8_t**>(g_Prof->g_DeviceWrapperPtr);
-    if (!devWrap || devWrap[0x19C] == 0) {
+    if (!devWrap) {
         return *reinterpret_cast<const float*>(g_Prof->g_DefaultAspect16_9);
     }
 
@@ -818,12 +814,14 @@ void ApplyPatches(HMODULE hMod) {
 
         g_OrigSetResolution = reinterpret_cast<SetResolutionFn>(
             HookRelCall(g_Prof->callSetResolution, reinterpret_cast<uintptr_t>(&Hook_SetResolution)));
-        g_OrigFillPP = reinterpret_cast<FillPresentParamsFn>(
-            HookRelCall(g_Prof->callFillPresentParams, reinterpret_cast<uintptr_t>(&Hook_FillPresentParams)));
 
         g_OrigCreateWindowExA = *reinterpret_cast<CreateWindowExAFn*>(g_Prof->iatCreateWindowExA);
         WriteU32(g_Prof->iatCreateWindowExA,
                  static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&Hook_CreateWindowExA)));
+
+        g_OrigDirect3DCreate9 = *reinterpret_cast<Direct3DCreate9Fn*>(g_Prof->iatDirect3DCreate9);
+        WriteU32(g_Prof->iatDirect3DCreate9,
+                 static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&Hook_Direct3DCreate9)));
 
         if (g_Cfg.WindowedMode == 1) {
             const uint8_t expMouseY[3] = { 0x83, 0xE1, 0x18 };
@@ -835,9 +833,11 @@ void ApplyPatches(HMODULE hMod) {
     }
 
     if (isWindowed || g_Cfg.FixAspectRatio) {
-        g_OrigDirect3DCreate9 = *reinterpret_cast<Direct3DCreate9Fn*>(g_Prof->iatDirect3DCreate9);
-        WriteU32(g_Prof->iatDirect3DCreate9,
-                 static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&Hook_Direct3DCreate9)));
+        const uint8_t expFillPP[5] = { 0x83, 0xEC, 0x1C, 0x53, 0x55 };
+        g_OrigFillPP = reinterpret_cast<FillPresentParamsFn>(
+            InstallDetour5(g_Prof->fnFillPresentParams,
+                           reinterpret_cast<uintptr_t>(&Hook_FillPresentParams),
+                           expFillPP));
 
         WriteJmp(g_Prof->fnGetAspectRatio, reinterpret_cast<uintptr_t>(&Hook_GetAspectRatio), 5);
     }
