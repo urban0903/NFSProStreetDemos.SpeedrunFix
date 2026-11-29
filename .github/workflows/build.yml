@@ -1,0 +1,34 @@
+name: Build NFSProStreetDemos.SpeedrunFix (x86 ASI)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-x86:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (Win32 / x86)
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A Win32
+
+      - name: Build Release
+        run: cmake --build build --config Release
+
+      - name: Package ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/scripts | Out-Null
+          Copy-Item build/Release/NFSProStreetDemos.SpeedrunFix.asi dist/scripts/
+          Copy-Item NFSProStreetDemos.SpeedrunFix.ini dist/scripts/
+          Compress-Archive -Path dist/scripts -DestinationPath dist/NFSProStreetDemos.SpeedrunFix-x86.zip -Force
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NFSProStreetDemos.SpeedrunFix-x86
+          path: dist/NFSProStreetDemos.SpeedrunFix-x86.zip
