@@ -19,13 +19,15 @@ jobs:
       - name: Build Release
         run: cmake --build build --config Release
 
-      - name: Package ZIP
+      - name: Download Ultimate ASI Loader (Win32 dinput8.dll) & Package ZIP
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/scripts | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/Win32-latest/dinput8-Win32.zip" -OutFile "dinput8-Win32.zip"
+          Expand-Archive -Path "dinput8-Win32.zip" -DestinationPath "dist" -Force
           Copy-Item build/Release/NFSProStreetDemos.SpeedrunFix.asi dist/scripts/
           Copy-Item NFSProStreetDemos.SpeedrunFix.ini dist/scripts/
-          Compress-Archive -Path dist/scripts -DestinationPath dist/NFSProStreetDemos.SpeedrunFix-x86.zip -Force
+          Compress-Archive -Path dist/dinput8.dll, dist/scripts -DestinationPath dist/NFSProStreetDemos.SpeedrunFix-x86.zip -Force
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
