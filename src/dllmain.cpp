@@ -15,6 +15,7 @@
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+constexpr float  kAspect16_9 = 16.0f / 9.0f;
 
 struct Config {
     int ResDetect = 1;
@@ -41,7 +42,7 @@ struct BuildProfile {
     uintptr_t mouseWideMulPtr;       // 4-byte ptr inside fmul qword ptr [...]
     uintptr_t mouseWideSubPtr;       // 4-byte ptr inside fsub qword ptr [...]
     uintptr_t fnGetAspectRatio;      // __cdecl float()
-    uintptr_t hudDivBasePtr;         // 4-byte ptr inside fdivr qword ptr [...]
+    uintptr_t hudDivBasePtr;         // 4-byte ptr inside fdivr qword ptr [009A2BD8] (val=1.2266666889)
     uintptr_t setProjectionHook;     // 0F B7 CB 89 4C 24 28 (7 bytes)
     uintptr_t drawFmvTail;           // E8 ... (call IsWidescreen at end of DrawFMV)
 };
@@ -116,7 +117,6 @@ uint32_t g_LastModeH    = 0;
 uint32_t g_LastCfgW     = 0;
 uint32_t g_LastCfgH     = 0;
 
-double g_HudDivBase     = 4.0 / 3.0;
 double g_MouseWideSpanX = 480.0 * (16.0 / 9.0);
 double g_MouseWideOffX  = 240.0 * (16.0 / 9.0) - 320.0;
 
@@ -265,12 +265,17 @@ bool WriteJmp(uintptr_t from, uintptr_t to, size_t totalBytes) {
     return WriteMem(from, patch, totalBytes);
 }
 
-uintptr_t HookRelCall(uintptr_t callSite, uintptr_t hookTarget) {
+uintptr_t DecodeRelCallTarget(uintptr_t callSite) {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(callSite);
     if (p[0] != 0xE8) return 0;
-    int32_t origRel = 0;
-    std::memcpy(&origRel, p + 1, 4);
-    uintptr_t origTarget = static_cast<uintptr_t>(callSite + 5 + origRel);
+    int32_t rel = 0;
+    std::memcpy(&rel, p + 1, 4);
+    return static_cast<uintptr_t>(callSite + 5 + rel);
+}
+
+uintptr_t HookRelCall(uintptr_t callSite, uintptr_t hookTarget) {
+    uintptr_t origTarget = DecodeRelCallTarget(callSite);
+    if (!origTarget) return 0;
     int32_t newRel = static_cast<int32_t>(hookTarget - (callSite + 5));
     if (!WriteMem(callSite + 1, &newRel, 4)) return 0;
     return origTarget;
@@ -485,7 +490,6 @@ void __fastcall Hook_FillPresentParams(void* devWrapPtr, void* /*edx*/, uint8_t*
             *reinterpret_cast<int*>(g_Prof->g_WindowedFlag) = 1;
         }
 
-        // Native engine windowed flag & window handle inside DeviceWrapper
         devWrap[0x19C] = 1;
         if (hwnd) {
             *reinterpret_cast<HWND*>(devWrap + 0x1A0) = hwnd;
@@ -620,7 +624,7 @@ IDirect3D9* WINAPI Hook_Direct3DCreate9(UINT SDKVersion) {
 }
 
 // ============================================================================
-// Hooks: FixAspectRatio & FMVWidescreenMode
+// Hooks: FixAspectRatio (Native 16:9 HUD/Menu + No 4:3 Cropping + Ultrawide Hor+)
 // ============================================================================
 
 float __cdecl Hook_GetAspectRatio() {
@@ -631,35 +635,50 @@ float __cdecl Hook_GetAspectRatio() {
 
     uint32_t w = 0, h = 0;
     GetActiveResolution(w, h);
-    float aspect = (h > 0) ? (static_cast<float>(w) / static_cast<float>(h)) : (16.0f / 9.0f);
+    float aspect = (h > 0) ? (static_cast<float>(w) / static_cast<float>(h)) : kAspect16_9;
 
     if (g_Cfg.FixAspectRatio) {
-        g_MouseWideSpanX = 480.0 * static_cast<double>(aspect);
-        g_MouseWideOffX  = 240.0 * static_cast<double>(aspect) - 320.0;
+        // Keep HUD/mouse virtual span >= 16:9 so 4:3 resolutions never crop the 16:9 FEng menu/HUD
+        double hudAspect = (aspect < kAspect16_9) ? static_cast<double>(kAspect16_9) : static_cast<double>(aspect);
+        g_MouseWideSpanX = 480.0 * hudAspect;
+        g_MouseWideOffX  = 240.0 * hudAspect - 320.0;
     }
     return aspect;
 }
 
-void __cdecl FixProjectionFov(int viewID, uint32_t fovAngle16, float* pFovMult, float* pInvAspect) {
-    if ((viewID >= 0x29 && viewID <= 0x2E) || viewID == 0x0F) return;
-    if (fovAngle16 == 0) return;
-
+float __cdecl Hook_GetHudAspectRatio() {
     float aspect = Hook_GetAspectRatio();
-    if (aspect <= 0.1f) return;
+    // Original HUD_Aspect_Func divides 1.2266666889 / aspect:
+    //   - On 16:9: 1.2266666889 / 1.777778 = 0.69 (exact native 16:9 HUD & Menu placement!)
+    //   - On 4:3 / 16:10: clamped to 16:9 (0.69) so elements never crop when switching 16:9 -> 4:3
+    //   - On 21:9+: scales dynamically with aspect (e.g. 0.5175 on 21:9) with zero HUD stretch
+    return (aspect < kAspect16_9) ? kAspect16_9 : aspect;
+}
 
+void __cdecl FixProjectionFov(int viewID, uint32_t fovAngle16, float* pFovMult, float* pInvAspect) {
+    // ONLY adjust the 6 main 3D gameplay cameras!
+    // Never touch FEng / Menu / reflection / shadow views (fixes the black border around the main menu).
     const bool isMainCam = (viewID == 1 || viewID == 2 || viewID == 5 ||
                             viewID == 6 || viewID == 0x19 || viewID == 0x28);
+    if (!isMainCam || fovAngle16 == 0) return;
 
-    const double baseVertScale = isMainCam ? (0.75 * 1.1) : 0.75;
+    float aspect = Hook_GetAspectRatio();
+    if (aspect <= 1.35f) return; // Native 4:3 branch in SetProjection is already exact
+
+    // Native 16:9 branch in SetProjection is already exact (~1.7778);
+    // only convert non-16:9 widescreen (16:10, 21:9, 32:9) to Hor+ anchored to the game's native 16:9 vertical FOV.
+    if (std::fabs(aspect - kAspect16_9) < 0.01f) return;
+
+    const double ratio         = static_cast<double>(aspect) / static_cast<double>(kAspect16_9);
     const double halfAngleBase = static_cast<double>(fovAngle16) * 0.5 * (2.0 * kPi / 65536.0);
-    const double halfVFovRad   = halfAngleBase * baseVertScale;
-    double halfHFovRad         = std::atan(std::tan(halfVFovRad) * static_cast<double>(aspect));
+    const double h16_9         = halfAngleBase * static_cast<double>(*pFovMult);
+    double hNew                = std::atan(std::tan(h16_9) * ratio);
 
     constexpr double kMaxHalfFov = 78.0 * (kPi / 180.0);
-    if (halfHFovRad > kMaxHalfFov) halfHFovRad = kMaxHalfFov;
+    if (hNew > kMaxHalfFov) hNew = kMaxHalfFov;
 
-    *pInvAspect = static_cast<float>(baseVertScale);
-    *pFovMult   = static_cast<float>(halfHFovRad / halfAngleBase);
+    *pInvAspect = static_cast<float>(static_cast<double>(*pInvAspect) * ratio);
+    *pFovMult   = static_cast<float>(hNew / halfAngleBase);
 }
 
 __declspec(naked) void Hook_SetProjection() {
@@ -709,17 +728,16 @@ void __cdecl DrawFMV_Impl(void* pRenderer, void* pTarget) {
     }
 
     D3DVIEWPORT9 fmvVp = origVp;
-    constexpr float kFmvAspect = 16.0f / 9.0f;
     const float screenAspect = static_cast<float>(w) / static_cast<float>(h);
 
-    if (screenAspect > kFmvAspect + 0.01f) {
-        DWORD vpW = static_cast<DWORD>(static_cast<float>(h) * kFmvAspect + 0.5f);
+    if (screenAspect > kAspect16_9 + 0.01f) {
+        DWORD vpW = static_cast<DWORD>(static_cast<float>(h) * kAspect16_9 + 0.5f);
         fmvVp.X = (w > vpW) ? (w - vpW) / 2 : 0;
         fmvVp.Y = 0;
         fmvVp.Width = vpW;
         fmvVp.Height = h;
-    } else if (screenAspect < kFmvAspect - 0.01f) {
-        DWORD vpH = static_cast<DWORD>(static_cast<float>(w) / kFmvAspect + 0.5f);
+    } else if (screenAspect < kAspect16_9 - 0.01f) {
+        DWORD vpH = static_cast<DWORD>(static_cast<float>(w) / kAspect16_9 + 0.5f);
         fmvVp.X = 0;
         fmvVp.Y = (h > vpH) ? (h - vpH) / 2 : 0;
         fmvVp.Width = w;
@@ -843,16 +861,34 @@ void ApplyPatches(HMODULE hMod) {
     }
 
     if (g_Cfg.FixAspectRatio) {
-        WriteU32(g_Prof->hudDivBasePtr,   static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&g_HudDivBase)));
+        // 1. Decode IsWidescreen() BEFORE patching drawFmvTail, and force it to return 1
+        //    so FEng keeps its unified widescreen layout across 16:9, 4:3, and ultrawide (no cropping on 16:9 -> 4:3).
+        uintptr_t fnIsWidescreen = DecodeRelCallTarget(g_Prof->drawFmvTail);
+        if (fnIsWidescreen && DecodeRelCallTarget(fnIsWidescreen) == g_Prof->fnGetAspectRatio) {
+            const uint8_t retTrue[6] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 }; // mov eax, 1; ret
+            WriteMem(fnIsWidescreen, retTrue, sizeof(retTrue));
+        }
+
+        // 2. Keep original 1.2266666889 HUD divisor (exact native 16:9 HUD/menu placement!),
+        //    and redirect the GetAspectRatio call inside HUD_Aspect_Func to Hook_GetHudAspectRatio()
+        //    so 4:3 uses 0.69 (no cropping) while 21:9+ scales smoothly.
+        uintptr_t hudCallAspect = g_Prof->hudDivBasePtr - 7;
+        if (DecodeRelCallTarget(hudCallAspect) == g_Prof->fnGetAspectRatio) {
+            HookRelCall(hudCallAspect, reinterpret_cast<uintptr_t>(&Hook_GetHudAspectRatio));
+        }
+
+        // 3. Synchronize mouse X coordinates with Hook_GetHudAspectRatio()
         WriteU32(g_Prof->mouseWideMulPtr, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&g_MouseWideSpanX)));
         WriteU32(g_Prof->mouseWideSubPtr, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&g_MouseWideOffX)));
 
+        // 4. Hor+ FOV for main 3D gameplay cameras on non-16:9 widescreen (untouched on 16:9, 4:3, and FEng/Menu)
         const uint8_t expProj[7] = { 0x0F, 0xB7, 0xCB, 0x89, 0x4C, 0x24, 0x28 };
         if (CheckBytes(g_Prof->setProjectionHook, expProj, sizeof(expProj))) {
             g_SetProjRetAddr = g_Prof->setProjectionHook + 7;
             WriteJmp(g_Prof->setProjectionHook, reinterpret_cast<uintptr_t>(&Hook_SetProjection), 7);
         }
 
+        // 5. FMVWidescreenMode (1 = fullscreen, 0 = centered 16:9 viewport)
         const uint8_t expFmvCall = 0xE8;
         if (CheckBytes(g_Prof->drawFmvTail, &expFmvCall, 1)) {
             WriteJmp(g_Prof->drawFmvTail, reinterpret_cast<uintptr_t>(&Hook_DrawFMVTail), 5);
